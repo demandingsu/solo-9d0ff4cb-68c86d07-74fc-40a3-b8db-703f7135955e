@@ -69,19 +69,40 @@ gunicorn --workers 1 --threads 8 --bind 0.0.0.0:8000 paperproof.server:app
 
 ```
 paperproof/
-  engine.py          # 纯标准库几何引擎：Layer/PaperSession、折叠、盖印、payload、不变量自检
+  engine.py          # 纯标准库几何引擎：Layer/PaperSession（含每纸一把 RLock）、
+                     #   折叠、盖印、payload、不变量自检
   demo.py            # 一键演示剧本（服务端 / 命令行 / 网页共用同一条引擎路径）
-  server.py          # Flask 应用：SessionStore + JSON API + 页面路由 + /api/demo
+  server.py          # Flask 应用：SessionStore + 每纸锁内的 JSON API + 页面路由 + /api/demo
   templates/index.html
   static/css/styles.css
   static/js/app.js   # 原生 JS + SVG 渲染、事件、演示播放（无前端依赖/CDN）
-tests/test_engine.py # 15 个 unittest：手算小例子、不等折、演示剧本、60 组随机折法性质
-scripts/demo_api.py  # 标准库 urllib 的端到端 HTTP 演示/断言
+tests/test_engine.py      # 15 个 unittest：手算小例子、不等折、演示剧本、60 组随机折法性质
+tests/test_concurrency.py # 11 个并发/线性化 unittest（含 Flask HTTP 层，子集 DP 验证可串行化）
+scripts/demo_api.py        # 标准库 urllib 的端到端 HTTP 演示/断言
+scripts/concurrency_check.py # 并发折叠 + 交错盖印的端到端验收（参考引擎重放，线性化判定）
 scripts/frontend_smoke.js  # jsdom 驱动真实 app.js 的 26 项交互冒烟
 scripts/snapshot_svg.js     # 从真实渲染导出关键状态 SVG
 Dockerfile / docker-compose.yml / requirements.txt
 docs/                # 实测记录、测试输出、浏览器截图与 SVG 快照
 ```
+
+### 并发正确性（同一张纸同时收到多笔操作时）
+
+- **每纸一把可重入锁**：`PaperSession.lock`（`threading.RLock`）。对同一张纸的
+  折叠/退折/盖印/清空印记/重置/取状态，都在该锁内一次完成
+  「校验 → 改动 → 不变量自检 → 取完整状态快照」，因此同一会话上并发到达的操作
+  **严格等价于按某个顺序逐笔串行生效（线性化）**。
+- 校验依据的是该笔操作**生效瞬间**的纸面（当前板尺寸、缝位、格位、栈顶）。
+  失效操作在任何改动之前抛出 `PaperError` → HTTP 400 中文原因，
+  **纸面、印记、历史都不变**；不再出现旧版「校验通过后板被别的线程缩小，
+  折叠中途索引越界」导致的 500。
+- 锁按纸张隔离：处理 A 纸时 B 纸用自己的锁，仍可并发操作，互不阻塞、不串状态。
+- 两道折都成功后退掉末道，恢复的是该道折之前压入历史的**整块板快照**，
+  因此精确回到上一道折完的叠放（逐层身份/正反面/符号都一致）。
+- 每个成功回包都在锁内构建 `state`（完整 `board`/`unfolded`/`history`/计数），
+  `GET /api/state` 同样在锁内读取，并发写期间也只会读到自洽的已提交状态。
+- 容器固定 **1 worker + 8 线程**：会话在进程内存中，多线程共享同一把纸锁；
+  多 worker/多副本需要换成共享存储（见「已知边界」）。
 
 ### 几何模型要点
 
@@ -118,11 +139,15 @@ docs/                # 实测记录、测试输出、浏览器截图与 SVG 快�
 ## 自检与实测
 
 ```bash
-# 引擎单测（15 项，含 60 组随机折法 + 全退恢复性质）
+# 引擎单测 + 并发线性化测试（共 26 项；含 60 组随机折法、并发折叠/盖印/退折、
+# Flask HTTP 层并发，未装 Flask 时自动跳过 HTTP 用例）
 PYTHONPATH=/workspace python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 # 启动服务后，端到端 HTTP 演示（带断言）
 python3 scripts/demo_api.py http://127.0.0.1:8000
+
+# 启动服务后，并发折叠 + 交错盖印的端到端验收（参考引擎重放判定线性化）
+python3 scripts/concurrency_check.py http://127.0.0.1:8000
 
 # 前端 jsdom 冒烟（需先 npm install jsdom）
 NODE_PATH=/path/to/node_modules node scripts/frontend_smoke.js
@@ -132,9 +157,11 @@ NODE_PATH=/path/to/node_modules node scripts/frontend_smoke.js
 
 ## 已知边界 / 未完成项
 
-- 会话保存在单进程内存中；Compose 固定 1 worker。多副本/重启会丢会话
-  （印记与折痕不持久化到磁盘/数据库）。
+- 会话保存在单进程内存中；并发安全由进程内「每纸一把锁」保证，Compose 固定
+  1 worker（8 线程共享该锁）。多 worker/多副本/重启会丢会话
+  （印记与折痕不持久化到磁盘/数据库），横向扩展前需换共享存储并把锁迁移到存储层。
 - 箭头为八方向符号箭头；未做任意角度、文字或多颜色印章。
 - 折法限定为沿当前板整行/整列格缝、把整侧矩形翻面（与题目「点格缝选一侧」一致）；
   不支持斜折、局部折、折痕位置脱离整数格缝。
-- 沙箱内无 Docker 守护进程，Compose 未在本机实际 `up`；已用 gunicorn 同命令验证。
+- 沙箱内无 Docker 守护进程，Compose 未在本机实际 `up`；已用与 Dockerfile `CMD`
+  完全相同的 gunicorn 命令（1 worker、8 threads）实测全部 API、并发验收与浏览器流程。

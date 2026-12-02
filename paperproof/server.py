@@ -20,7 +20,12 @@ from .engine import MAX_GRID, PaperError, PaperSession
 
 
 class SessionStore:
-    """内存会话表（单容器演示足够；多 worker 时需换成共享存储）。"""
+    """内存会话表（单容器演示足够；多 worker 时需换成共享存储）。
+
+    会话字典本身由一把全局锁保护；而每张纸（``PaperSession``）另有自己的
+    会话锁，所有折叠/盖印/退折/查询都在该纸的锁内完成。因此同一张纸上的
+    并发请求会按某一顺序逐笔线性生效，不同纸张之间互不阻塞。
+    """
 
     def __init__(self) -> None:
         self._sessions: Dict[str, PaperSession] = {}
@@ -40,15 +45,20 @@ class SessionStore:
             return self._sessions.get(sid)
 
     def reset(self, sid: Optional[str], rows: int, cols: int) -> Tuple[str, PaperSession]:
-        session = PaperSession(rows, cols)
-        if sid and sid in self._sessions:
-            with self._lock:
-                self._sessions[sid] = session
-            return sid, session
-        new_sid = uuid.uuid4().hex
         with self._lock:
+            existing = self._sessions.get(sid) if sid else None
+            if existing is not None:
+                # 复用旧 sid：在该纸自己的锁内整体重置，与在途操作互斥
+                existing.reset(rows, cols)
+                return sid, existing
+            new_sid = uuid.uuid4().hex
+            session = PaperSession(rows, cols)
             self._sessions[new_sid] = session
-        return new_sid, session
+            return new_sid, session
+
+    def put(self, sid: str, session: PaperSession) -> None:
+        with self._lock:
+            self._sessions[sid] = session
 
 
 store = SessionStore()
@@ -135,7 +145,10 @@ def create_app() -> Flask:
         session = store.get(sid)
         if session is None:
             return jsonify({"ok": False, "error": "会话不存在或已过期"}), 404
-        return jsonify({"ok": True, "sid": sid, "state": session.payload()})
+        # 在该纸的锁内取完整状态，避免读到折叠中途的半成品纸面
+        with session.locked():
+            state = session.payload()
+        return jsonify({"ok": True, "sid": sid, "state": state})
 
     # ------------------------------------------------------------------ actions
     @app.post("/api/fold")
@@ -149,25 +162,23 @@ def create_app() -> Flask:
             axis = str(data.get("axis", ""))
             k = int(data.get("k"))
             side = str(data.get("side", ""))
-            record = session.fold(axis, k, side)
-            session.assert_invariants()
+            # 整张纸的「校验 -> 折叠 -> 不变量自检 -> 取完整状态」在同一把纸锁内完成，
+            # 与同纸其他请求互斥；失效请求在改动前抛出，纸面/印记/历史均不变。
+            with session.locked():
+                record = session._fold_locked(axis, k, side)
+                session.assert_invariants()
+                state = session._payload_locked()
+            fold_info = {
+                "seq": record.seq,
+                "axis": record.axis,
+                "k": record.k,
+                "side": record.side,
+                "label": record.label,
+                "to": [record.to_w, record.to_h],
+            }
         except (PaperError, TypeError, ValueError) as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
-        return jsonify(
-            {
-                "ok": True,
-                "sid": sid,
-                "state": session.payload(),
-                "fold": {
-                    "seq": record.seq,
-                    "axis": record.axis,
-                    "k": record.k,
-                    "side": record.side,
-                    "label": record.label,
-                    "to": [record.to_w, record.to_h],
-                },
-            }
-        )
+        return jsonify({"ok": True, "sid": sid, "state": state, "fold": fold_info})
 
     @app.post("/api/stamp")
     def stamp():
@@ -183,10 +194,12 @@ def create_app() -> Flask:
             if not isinstance(direction, (list, tuple)) or len(direction) != 2:
                 raise PaperError("dir 必须是 [dx, dy] 两分量数组")
             dx, dy = int(direction[0]), int(direction[1])
-            info = session.stamp(x, y, dx, dy)
+            with session.locked():
+                info = session._stamp_locked(x, y, dx, dy)
+                state = session._payload_locked()
         except (PaperError, TypeError, ValueError) as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
-        return jsonify({"ok": True, "sid": sid, "state": session.payload(), "stamp": info})
+        return jsonify({"ok": True, "sid": sid, "state": state, "stamp": info})
 
     @app.post("/api/undo")
     def undo():
@@ -197,10 +210,13 @@ def create_app() -> Flask:
         assert session is not None
         try:
             steps = int(data.get("steps", 1))
-            done = session.undo(steps)
+            with session.locked():
+                done = session._undo_locked(steps)
+                session.assert_invariants()
+                state = session._payload_locked()
         except (PaperError, TypeError, ValueError) as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
-        return jsonify({"ok": True, "sid": sid, "state": session.payload(), "undone": done})
+        return jsonify({"ok": True, "sid": sid, "state": state, "undone": done})
 
     @app.post("/api/clear-marks")
     def clear_marks():
@@ -209,8 +225,10 @@ def create_app() -> Flask:
         if err is not None:
             return err
         assert session is not None
-        removed = session.clear_marks()
-        return jsonify({"ok": True, "sid": sid, "state": session.payload(), "removed": removed})
+        with session.locked():
+            removed = session.clear_marks()
+            state = session._payload_locked()
+        return jsonify({"ok": True, "sid": sid, "state": state, "removed": removed})
 
     @app.post("/api/demo")
     def demo():
@@ -224,8 +242,7 @@ def create_app() -> Flask:
         except PaperError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         sid = uuid.uuid4().hex
-        with store._lock:
-            store._sessions[sid] = session
+        store.put(sid, session)
         return jsonify(
             {"ok": True, "sid": sid, "trace": trace, "state": session.payload()}
         )

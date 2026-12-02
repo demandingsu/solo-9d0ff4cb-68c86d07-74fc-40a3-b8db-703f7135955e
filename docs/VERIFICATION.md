@@ -1,6 +1,13 @@
 # 完工核对与实测报告
 
-日期：2026-12-02　环境：Debian 12 容器（Python 3.11，Node 22；本机无 Docker CLI/守护进程）
+日期：2026-12-02（并发缺陷修复见同目录 [`concurrency_fix.md`](concurrency_fix.md)）
+环境：Debian 12 容器（Python 3.11，Node 22；本机无 Docker CLI/守护进程）
+
+> **2026-12-02 并发修复补充**：新增 `tests/test_concurrency.py`（11 项并发/
+> 线性化测试）与 `scripts/concurrency_check.py`（端到端并发验收），全套测试
+> 由 15 项增至 **26 项全部通过**；并发折叠 500 与「历史两道、纸面一道」的
+> 丢更新已修复，实测明细见 [`concurrency_fix.md`](concurrency_fix.md) 与
+> `concurrency_run_gunicorn.txt` / `concurrency_run_flask.txt`。
 
 ## 1. 核对范围
 

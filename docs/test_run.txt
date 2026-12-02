@@ -1,3 +1,22 @@
+test_concurrent_horizontal_and_vertical_never_500_or_lost (test_concurrency.TestConcurrentFoldLinearization.test_concurrent_horizontal_and_vertical_never_500_or_lost)
+复现题面缺陷：同纸并发横折+竖折（含边缘缝位/小板/大板多轮）。 ... ok
+test_concurrent_stamp_then_unfold_keeps_location_and_orientation (test_concurrency.TestConcurrentFoldLinearization.test_concurrent_stamp_then_unfold_keeps_location_and_orientation)
+交错盖印：印记落在当时露出的原纸面；展开后落点与朝向仍可核对。 ... ok
+test_different_papers_never_block_each_other (test_concurrency.TestConcurrentFoldLinearization.test_different_papers_never_block_each_other)
+两张纸并发操作：各自独立推进，互不阻塞、互不串状态。 ... ok
+test_mixed_concurrent_ops_are_linearizable (test_concurrency.TestConcurrentFoldLinearization.test_mixed_concurrent_ops_are_linearizable)
+折叠/盖印/退折/清空混合同发：终态必落在合法串行化集合内。 ... ok
+test_rejected_operation_changes_nothing (test_concurrency.TestConcurrentFoldLinearization.test_rejected_operation_changes_nothing)
+失效操作（缝位/格位按当时纸面核对失败）不得改动纸面、印记或历史。 ... ok
+test_reset_concurrent_with_folds (test_concurrency.TestConcurrentFoldLinearization.test_reset_concurrent_with_folds)
+重置与在途折叠并发：要么保留重置后的新纸，要么重置覆盖旧纸，状态始终自洽。 ... ok
+test_undo_last_fold_returns_to_previous_stack (test_concurrency.TestConcurrentFoldLinearization.test_undo_last_fold_returns_to_previous_stack)
+两道折都成功后，退掉末道必须精确回到上一道折完的叠放（逐层身份/面/符号）。 ... ok
+test_http_concurrent_folds_no_500_and_linearizable (test_concurrency.TestHTTPConcurrency.test_http_concurrent_folds_no_500_and_linearizable) ... ok
+test_http_concurrent_readers_always_get_consistent_state (test_concurrency.TestHTTPConcurrency.test_http_concurrent_readers_always_get_consistent_state)
+并发写期间，每个 GET /api/state 都必须读到自洽的完整已提交状态。 ... ok
+test_http_invalid_concurrent_ops_are_400_and_state_untouched (test_concurrency.TestHTTPConcurrency.test_http_invalid_concurrent_ops_are_400_and_state_untouched) ... ok
+test_http_two_sessions_concurrent (test_concurrency.TestHTTPConcurrency.test_http_two_sessions_concurrent) ... ok
 test_full_demo_trace_and_final_mark (test_engine.TestDemoScenario.test_full_demo_trace_and_final_mark) ... ok
 test_default_and_bounds (test_engine.TestInitialState.test_default_and_bounds) ... ok
 test_invariants_initial (test_engine.TestInitialState.test_invariants_initial) ... ok
@@ -16,6 +35,6 @@ test_bottom_larger_side (test_engine.TestUnequalFoldOverhang.test_bottom_larger_
 test_depths_and_identities (test_engine.TestUnequalFoldOverhang.test_depths_and_identities) ... ok
 
 ----------------------------------------------------------------------
-Ran 15 tests in 0.291s
+Ran 26 tests in 94.265s
 
 OK

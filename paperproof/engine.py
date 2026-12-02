@@ -45,8 +45,10 @@
 from __future__ import annotations
 
 import copy
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 MAX_GRID = 16
 
@@ -141,7 +143,19 @@ def seam_label(axis: str, k: int, h: int, w: int, side: str) -> str:
 
 
 class PaperSession:
-    """一次打样会话：纸张、当前叠放板、永久印记、逐道折历史。"""
+    """一次打样会话：纸张、当前叠放板、永久印记、逐道折历史。
+
+    并发模型
+    --------
+    每张纸（会话）持有一把可重入锁 ``lock``。对同一张纸的任何操作
+    （折叠/退折/盖印/清空/重置/取状态）都必须在该锁内完成「校验 → 改动 →
+    取完整状态快照」全过程，从而保证：
+
+    * 同一并发会话上的操作严格等价于按某个顺序逐笔串行生效（线性化）；
+    * 校验依据的始终是该笔操作生效瞬间的纸面，失效操作在改动前即抛
+      ``PaperError``，纸面、印记与历史都不会被污染；
+    * 不同纸张各用各的锁，处理一张纸时其他纸张仍可并发操作。
+    """
 
     def __init__(self, rows: int = 4, cols: int = 4):
         self.rows, self.cols = _validate_size(rows, cols)
@@ -149,7 +163,15 @@ class PaperSession:
         self.history: List[FoldRecord] = []
         self.mark_seq = 0
         self.fold_seq = 0
+        # 每张纸一把可重入锁：仅串行化对同一张纸的访问，不阻塞其他纸张
+        self.lock = threading.RLock()
         self._init_board()
+
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        """在本纸的会话锁内执行整块操作（可重入）。"""
+        with self.lock:
+            yield
 
     def _init_board(self) -> None:
         # board[y][x]：自底向上的 Layer 列表；初始每格只有一个正面朝上的原始层
@@ -159,7 +181,22 @@ class PaperSession:
         ]
 
     # ------------------------------------------------------------------ folds
+    def reset(self, rows: int, cols: int) -> None:
+        """把本张纸整体重置为新规格（清空叠放、印记与折痕历史）。"""
+        rows, cols = _validate_size(rows, cols)
+        with self.lock:
+            self.rows, self.cols = rows, cols
+            self.marks = {}
+            self.history = []
+            self.mark_seq = 0
+            self.fold_seq = 0
+            self._init_board()
+
     def fold(self, axis: str, k: int, side: str) -> FoldRecord:
+        with self.lock:
+            return self._fold_locked(axis, k, side)
+
+    def _fold_locked(self, axis: str, k: int, side: str) -> FoldRecord:
         w = len(self.board[0])
         h = len(self.board)
         if axis not in ("h", "v"):
@@ -276,6 +313,10 @@ class PaperSession:
 
     def undo(self, steps: int = 1) -> int:
         """逐道退折；返回实际退回的道数。印记不受影响，始终留在原纸面。"""
+        with self.lock:
+            return self._undo_locked(steps)
+
+    def _undo_locked(self, steps: int) -> int:
         if not isinstance(steps, int) or steps < 1:
             raise PaperError("退折步数必须是正整数")
         done = 0
@@ -287,12 +328,17 @@ class PaperSession:
         return done
 
     def undo_all(self) -> int:
-        if not self.history:
-            return 0
-        return self.undo(len(self.history))
+        with self.lock:
+            if not self.history:
+                return 0
+            return self._undo_locked(len(self.history))
 
     # ------------------------------------------------------------------ stamps
     def stamp(self, x: int, y: int, dx: int, dy: int) -> Dict:
+        with self.lock:
+            return self._stamp_locked(x, y, dx, dy)
+
+    def _stamp_locked(self, x: int, y: int, dx: int, dy: int) -> Dict:
         w = len(self.board[0])
         h = len(self.board)
         if not (0 <= x < w and 0 <= y < h):
@@ -326,12 +372,14 @@ class PaperSession:
         }
 
     def clear_marks(self) -> int:
-        n = self.mark_count()
-        self.marks.clear()
-        return n
+        with self.lock:
+            n = self.mark_count()
+            self.marks.clear()
+            return n
 
     def mark_count(self) -> int:
-        return sum(len(v) for v in self.marks.values())
+        with self.lock:
+            return sum(len(v) for v in self.marks.values())
 
     # ------------------------------------------------------------- rendering
     def _arrow_payload(self, marks: List[Mark], layer: Layer) -> List[Dict]:
@@ -342,6 +390,11 @@ class PaperSession:
         return out
 
     def payload(self) -> Dict:
+        """该笔操作完成时的完整状态快照（在会话锁内构建，保证内部一致）。"""
+        with self.lock:
+            return self._payload_locked()
+
+    def _payload_locked(self) -> Dict:
         w = len(self.board[0])
         h = len(self.board)
         cells: List[Dict] = []
@@ -422,26 +475,28 @@ class PaperSession:
     # ------------------------------------------------------------- invariants
     def layer_identity_multiset(self) -> List[Tuple[int, int, str]]:
         """返回当前板上全部层的 (原始列, 原始行, 当前朝上的面) 列表。"""
-        ids: List[Tuple[int, int, str]] = []
-        for row in self.board:
-            for stack in row:
-                for layer in stack:
-                    ids.append((layer.oc, layer.orow, layer.face))
-        return ids
+        with self.lock:
+            ids: List[Tuple[int, int, str]] = []
+            for row in self.board:
+                for stack in row:
+                    for layer in stack:
+                        ids.append((layer.oc, layer.orow, layer.face))
+            return ids
 
     def assert_invariants(self) -> None:
         """自检：层总数不变、每个原始格恰好出现一次、栈非空。"""
-        total = 0
-        origins: List[Tuple[int, int]] = []
-        for y, row in enumerate(self.board):
-            for x, stack in enumerate(row):
-                assert stack, f"板格 ({x},{y}) 栈为空"
-                total += len(stack)
-                for layer in stack:
-                    origins.append((layer.oc, layer.orow))
-                    assert layer.mx in (1, -1) and layer.my in (1, -1)
-                    assert layer.face in ("F", "B")
-        assert total == self.rows * self.cols, (total, self.rows * self.cols)
-        assert sorted(origins) == sorted(
-            [(c, r) for r in range(self.rows) for c in range(self.cols)]
-        )
+        with self.lock:
+            total = 0
+            origins: List[Tuple[int, int]] = []
+            for y, row in enumerate(self.board):
+                for x, stack in enumerate(row):
+                    assert stack, f"板格 ({x},{y}) 栈为空"
+                    total += len(stack)
+                    for layer in stack:
+                        origins.append((layer.oc, layer.orow))
+                        assert layer.mx in (1, -1) and layer.my in (1, -1)
+                        assert layer.face in ("F", "B")
+            assert total == self.rows * self.cols, (total, self.rows * self.cols)
+            assert sorted(origins) == sorted(
+                [(c, r) for r in range(self.rows) for c in range(self.cols)]
+            )
